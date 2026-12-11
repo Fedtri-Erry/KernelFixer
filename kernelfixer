@@ -1,0 +1,1017 @@
+#!/usr/bin/env bash
+#
+#  KernelFixer - fix a Linux system that won't boot, from a live USB.
+#
+#  Fixes the usual suspects behind "grub rescue>", "Kernel panic - not
+#  syncing: VFS: Unable to mount root fs", emergency shells and
+#  "No bootable device": broken fstab, missing initramfs, broken
+#  bootloader, half-installed kernels and filesystem errors.
+#
+#  https://github.com/Fedtri-Erry/KernelFixer
+#  SPDX-License-Identifier: MIT
+#
+# shellcheck disable=SC2034,SC2054,SC2016
+set -o pipefail
+shopt -s nullglob
+
+VERSION="0.1.0"
+REPO_URL="https://github.com/Fedtri-Erry/KernelFixer"
+SPONSOR_URL="https://github.com/sponsors/Fedtri-Erry"
+MNT="/mnt/kernelfixer"
+LOG="/tmp/kernelfixer.log"
+
+# ---- options ---------------------------------------------------------------
+DRY_RUN=0 ASSUME_YES=0 AUTO=0 DIAG_ONLY=0 NO_FSCK=0
+ROOT_DEV="" ROOT_DIR="" ROOT_SUBVOL=""
+
+# ---- state -----------------------------------------------------------------
+TARGET="" FAMILY="unknown" OS_ID="" OS_NAME="Linux"
+BOOT_MODE="" ARCH="" ESP_MP="" ESP_DEV="" BOOT_DEV="" LOADER="none"
+MOUNTS=() PROBLEMS=() FIXED=() FAILED=() FSTAB_BAD_LINES=()
+CAND_DEV=() CAND_SUB=() CAND_NAME=()
+NEED_KERNEL=0 NEED_INITRAMFS=0 NEED_LOADER=0 NEED_LOADER_CFG=0
+ESP_NOT_IN_FSTAB=0 MODE_MISMATCH=0 REPAIRED=0 CHROOT_READY=0 CLEANED=0
+RESOLV_CREATED=0 RESOLV_BACKUP=""
+
+# ---- output ----------------------------------------------------------------
+if [[ -t 1 ]]; then
+    B=$'\e[1m' R=$'\e[31m' G=$'\e[32m' Y=$'\e[33m' C=$'\e[36m' D=$'\e[2m' N=$'\e[0m'
+else
+    B="" R="" G="" Y="" C="" D="" N=""
+fi
+
+log()  { printf '[%s] %s\n' "$(date +%T)" "$*" >>"$LOG"; }
+say()  { printf '%s\n' "$*"; log "$*"; }
+info() { printf '\n%s::%s %s%s%s\n' "$C$B" "$N" "$B" "$*" "$N"; log "INFO $*"; }
+ok()   { printf ' %s[ OK ]%s %s\n' "$G" "$N" "$*"; log "OK $*"; }
+warn() { printf ' %s[WARN]%s %s\n' "$Y" "$N" "$*" >&2; log "WARN $*"; }
+err()  { printf ' %s[FAIL]%s %s\n' "$R" "$N" "$*" >&2; log "ERROR $*"; }
+die()  { err "$*"; exit 1; }
+problem() { PROBLEMS+=("$1"); printf ' %s[ !! ]%s %s\n' "$R" "$N" "$1"; log "PROBLEM $1"; }
+
+banner() {
+    printf '%s' "$C"
+    cat <<'EOF'
+ _  __                    _ _____ _
+| |/ /___ _ __ _ __   ___| |  ___(_)_  _____ _ __
+| ' // _ \ '__| '_ \ / _ \ | |_  | \ \/ / _ \ '__|
+| . \  __/ |  | | | |  __/ |  _| | |>  <  __/ |
+|_|\_\___|_|  |_| |_|\___|_|_|   |_/_/\_\___|_|
+EOF
+    printf '%s  v%s - fix Linux that won'\''t boot%s\n' "$N$D" "$VERSION" "$N"
+    (( DRY_RUN )) && printf '  %sDRY RUN: nothing will be changed%s\n' "$Y$B" "$N"
+}
+
+usage() {
+    cat <<EOF
+KernelFixer $VERSION - fix a Linux system that won't boot.
+
+Boot a live USB (any distro), then run:  sudo ./kernelfixer
+
+Usage: kernelfixer [options]
+
+  -r, --root DEV       the broken system's root partition (e.g. /dev/sda2)
+  -d, --root-dir DIR   use a system you already mounted at DIR
+  -a, --auto           repair everything without asking
+  -y, --yes            answer yes to every question
+  -n, --dry-run        show what would be done, change nothing
+      --diagnose       only look for problems, then quit
+      --no-fsck        skip the filesystem check
+  -h, --help           show this help
+  -V, --version        show the version
+
+Log file: $LOG
+Bugs and ideas: $REPO_URL/issues
+EOF
+}
+
+# Run a command on the live system (prints it, logs it, respects --dry-run).
+run() {
+    log "RUN $*"
+    if (( DRY_RUN )); then printf '   %s[dry-run]%s %s\n' "$D" "$N" "$*"; return 0; fi
+    printf '   %s$ %s%s\n' "$D" "$*" "$N"
+    "$@" 2>&1 | tee -a "$LOG"
+    return "${PIPESTATUS[0]}"
+}
+
+# Run a command inside the broken system.
+in_chroot() {
+    log "CHROOT $*"
+    if (( DRY_RUN )); then printf '   %s[dry-run] (chroot)%s %s\n' "$D" "$N" "$*"; return 0; fi
+    printf '   %s(chroot) # %s%s\n' "$D" "$*" "$N"
+    chroot "$TARGET" /usr/bin/env -i HOME=/root TERM="${TERM:-linux}" LC_ALL=C \
+        DEBIAN_FRONTEND=noninteractive \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        "$@" 2>&1 | tee -a "$LOG"
+    return "${PIPESTATUS[0]}"
+}
+
+confirm() {
+    (( ASSUME_YES )) && return 0
+    local a
+    read -r -p "   $1 [y/N] " a </dev/tty || return 1
+    [[ $a == [yY]* ]]
+}
+
+result() {
+    if (( $1 == 0 )); then ok "$2"; FIXED+=("$2")
+    else err "$2 - failed (details in $LOG)"; FAILED+=("$2"); fi
+    return "$1"
+}
+
+# Is a program installed in the broken system?
+target_has() {
+    local d p
+    for d in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin; do
+        p=$TARGET$d/$1
+        [[ ( -L $p || -x $p ) && ! -d $p ]] && return 0
+    done
+    return 1
+}
+
+# ---- helpers ---------------------------------------------------------------
+osr_file() {
+    local f
+    for f in "$1/etc/os-release" "$1/usr/lib/os-release"; do
+        [[ -f $f && ! -L $f ]] && { echo "$f"; return 0; }
+    done
+    [[ -f $1/etc/os-release ]] && { echo "$1/etc/os-release"; return 0; }
+    return 1
+}
+
+osr_get() {
+    sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n1 | sed "s/^[\"']//; s/[\"']\$//"
+}
+
+# Turn an fstab spec (UUID=..., LABEL=..., /dev/...) into a device path.
+resolve_spec() {
+    local s=${1//\"/} d=""
+    case $s in
+        UUID=*)  [[ -e /dev/disk/by-uuid/${s#UUID=} ]] && d=$(readlink -f "/dev/disk/by-uuid/${s#UUID=}")
+                 [[ -z $d ]] && d=$(blkid -U "${s#UUID=}" 2>/dev/null) ;;
+        LABEL=*) d=$(blkid -L "${s#LABEL=}" 2>/dev/null) ;;
+        PARTUUID=*|PARTLABEL=*) d=$(blkid -c /dev/null -t "$s" -o device 2>/dev/null | head -n1) ;;
+        /dev/disk/by-*) d=$(readlink -f "$s" 2>/dev/null); [[ -b $d ]] || d="" ;;
+        /dev/*)  [[ -b $s ]] && d=$s ;;
+    esac
+    [[ -n $d ]] && echo "$d"
+}
+
+# Walk up from a partition / LVM / RAID device to the physical disk.
+disk_of() {
+    local d=$1 t pk i
+    for i in 1 2 3 4 5 6; do
+        t=$(lsblk -dno TYPE "$d" 2>/dev/null)
+        [[ $t == disk || $t == loop ]] && { echo "$d"; return 0; }
+        pk=$(lsblk -dno PKNAME "$d" 2>/dev/null | head -n1)
+        [[ -z $pk ]] && return 1
+        d=/dev/$pk
+    done
+    return 1
+}
+
+part_number() {
+    local d; d=$(readlink -f "$1")
+    cat "/sys/class/block/${d##*/}/partition" 2>/dev/null
+}
+
+# Can this disk boot the old BIOS way? (MBR disk, or GPT with a "BIOS boot" partition)
+bios_capable() {
+    local disk pt
+    disk=$(disk_of "${BOOT_DEV:-$ROOT_DEV}") || return 0
+    pt=$(lsblk -dno PTTYPE "$disk" 2>/dev/null)
+    [[ -z $pt ]] && pt=$(blkid -s PTTYPE -o value "$disk" 2>/dev/null)
+    [[ $pt == dos || -z $pt ]] && return 0
+    local types; types=$(lsblk -rno PARTTYPE "$disk" 2>/dev/null | tr -d '[:space:]')
+    [[ -z $types ]] && return 0   # can't tell (no udev info) - don't block the user
+    grep -qi '21686148-6449-6e6f-744e-656564454649' <<<"$(lsblk -rno PARTTYPE "$disk" 2>/dev/null)"
+}
+
+find_esp_part() {
+    local args=(-rpno NAME,PARTTYPE)
+    [[ -n $1 ]] && args+=("$1")
+    lsblk "${args[@]}" 2>/dev/null | awk 'tolower($2)=="c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || tolower($2)=="0xef" {print $1; exit}'
+}
+
+# "device fstype" for every block device (falls back to blkid when udev has no info)
+list_devices() {
+    local dev fs
+    while read -r dev fs; do
+        [[ -z $fs ]] && fs=$(blkid -s TYPE -o value "$dev" 2>/dev/null)
+        echo "$dev ${fs:-none}"
+    done < <(lsblk -rpno NAME,FSTYPE 2>/dev/null)
+}
+
+fstype_of() {
+    local fs; fs=$(lsblk -dno FSTYPE "$1" 2>/dev/null)
+    [[ -z $fs ]] && fs=$(blkid -s TYPE -o value "$1" 2>/dev/null)
+    echo "$fs"
+}
+
+kernel_versions() {
+    local d
+    for d in "$TARGET"/lib/modules/* "$TARGET"/usr/lib/modules/*; do
+        [[ -d $d/kernel || -f $d/modules.dep || -f $d/vmlinuz ]] && echo "${d##*/}"
+    done | sort -u
+}
+
+check_network() {
+    (( DRY_RUN )) && return 0
+    getent hosts deb.debian.org >/dev/null 2>&1 || ping -c1 -W3 1.1.1.1 >/dev/null 2>&1
+}
+
+# ---- finding and mounting the broken system ---------------------------------
+activate_storage() {
+    command -v vgchange >/dev/null && vgchange -ay >/dev/null 2>&1
+    command -v mdadm >/dev/null && mdadm --assemble --scan >/dev/null 2>&1
+    local dev fs
+    while read -r dev fs; do
+        [[ $fs == crypto_LUKS ]] || continue
+        [[ $(lsblk -rno TYPE "$dev" 2>/dev/null) == *crypt* ]] && continue
+        warn "Encrypted partition found: $dev"
+        if (( AUTO )) || [[ ! -t 0 ]]; then
+            warn "Unlock it first with:  cryptsetup open $dev cryptroot  then run KernelFixer again"
+            continue
+        fi
+        confirm "Unlock $dev now? (you'll be asked for its password)" || continue
+        if cryptsetup open "$dev" "kf-${dev##*/}" </dev/tty; then
+            ok "Unlocked $dev"
+            command -v vgchange >/dev/null && vgchange -ay >/dev/null 2>&1
+        else
+            warn "Could not unlock $dev"
+        fi
+    done < <(list_devices)
+}
+
+probe_roots() {
+    local probe=/tmp/kernelfixer-probe dev fs sub name f
+    CAND_DEV=() CAND_SUB=() CAND_NAME=()
+    mkdir -p "$probe"
+    while read -r dev fs; do
+        case $fs in ext2|ext3|ext4|btrfs|xfs|f2fs|jfs) ;; *) continue ;; esac
+        # never offer the system we're running from
+        [[ $(findmnt -rno TARGET -S "$dev" 2>/dev/null | head -n1) == / ]] && continue
+        for sub in "" "@" "@root" "root"; do
+            [[ -n $sub && $fs != btrfs ]] && break
+            if [[ -n $sub ]]; then mount -o ro,subvol="$sub" "$dev" "$probe" 2>/dev/null || continue
+            else mount -o ro "$dev" "$probe" 2>/dev/null || continue; fi
+            if f=$(osr_file "$probe") && [[ -d $probe/etc && -d $probe/usr ]]; then
+                name=$(osr_get PRETTY_NAME "$f"); [[ -z $name ]] && name=$(osr_get NAME "$f")
+                CAND_DEV+=("$dev"); CAND_SUB+=("$sub"); CAND_NAME+=("${name:-Linux}")
+                umount "$probe"; break
+            fi
+            umount "$probe"
+        done
+    done < <(list_devices)
+    rmdir "$probe" 2>/dev/null
+}
+
+select_root() {
+    local i c
+    info "Looking for installed Linux systems"
+    probe_roots
+    if [[ -n $ROOT_DEV ]]; then
+        [[ -b $ROOT_DEV ]] || die "$ROOT_DEV is not a disk partition"
+        for i in "${!CAND_DEV[@]}"; do
+            [[ ${CAND_DEV[i]} == "$ROOT_DEV" ]] && { ROOT_SUBVOL=${CAND_SUB[i]}; ok "Using ${CAND_NAME[i]} on $ROOT_DEV"; return; }
+        done
+        warn "No Linux system detected on $ROOT_DEV - trying anyway"
+        return
+    fi
+    (( ${#CAND_DEV[@]} )) || die "No installed Linux system found. Pick it yourself with --root /dev/XXX"
+    if (( ${#CAND_DEV[@]} == 1 )); then
+        ROOT_DEV=${CAND_DEV[0]} ROOT_SUBVOL=${CAND_SUB[0]}
+        ok "Found ${CAND_NAME[0]} on $ROOT_DEV"
+        return
+    fi
+    (( AUTO )) && die "Found more than one Linux system. Pick one with --root /dev/XXX"
+    say ""
+    say "Found ${#CAND_DEV[@]} Linux systems. Which one do you want to fix?"
+    for i in "${!CAND_DEV[@]}"; do
+        printf '   %s%d)%s %s  %s(%s, %s)%s\n' "$B" $((i + 1)) "$N" "${CAND_NAME[i]}" "$D" \
+            "${CAND_DEV[i]}" "$(lsblk -dno SIZE "${CAND_DEV[i]}" | tr -d ' ')" "$N"
+    done
+    while true; do
+        read -r -p "   Number: " c </dev/tty || die "No answer"
+        [[ $c =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#CAND_DEV[@]} )) && break
+        warn "Type a number from 1 to ${#CAND_DEV[@]}"
+    done
+    ROOT_DEV=${CAND_DEV[c - 1]} ROOT_SUBVOL=${CAND_SUB[c - 1]}
+}
+
+run_fsck() {
+    local fs rc
+    fs=$(fstype_of "$ROOT_DEV")
+    if findmnt -rn -S "$ROOT_DEV" >/dev/null 2>&1; then
+        warn "$ROOT_DEV is mounted somewhere, skipping the filesystem check"; return
+    fi
+    case $fs in
+        ext2|ext3|ext4)
+            confirm "Check $ROOT_DEV ($fs) for filesystem errors first? (recommended)" || return
+            info "Checking filesystem on $ROOT_DEV"
+            run e2fsck -fy "$ROOT_DEV"; rc=$?
+            if (( rc >= 4 )); then err "e2fsck could not fix everything (code $rc). The disk may be failing - back up your files!"; FAILED+=("Filesystem check")
+            elif (( rc > 0 )); then ok "Fixed filesystem errors"; FIXED+=("Fixed filesystem errors on $ROOT_DEV")
+            else ok "Filesystem is clean"; fi ;;
+        xfs)
+            confirm "Check $ROOT_DEV (xfs) for filesystem errors first?" || return
+            run xfs_repair "$ROOT_DEV" || warn "xfs_repair failed. If it mentions the log, mount and unmount the disk once, then retry" ;;
+        btrfs)
+            say "   btrfs: skipping repair (btrfs check --repair can make things worse). Run 'btrfs scrub' after you boot." ;;
+    esac
+}
+
+mount_target() {
+    local o
+    if [[ -n $ROOT_DIR ]]; then
+        TARGET=$(readlink -f "$ROOT_DIR")
+        [[ -d $TARGET/etc ]] || die "$ROOT_DIR doesn't look like a Linux system"
+        ROOT_DEV=$(findmnt -rno SOURCE --target "$TARGET" 2>/dev/null | head -n1 | sed 's/\[.*//')
+        ok "Using the system already mounted at $TARGET"
+        return
+    fi
+    TARGET=$MNT
+    mountpoint -q "$TARGET" 2>/dev/null && die "$TARGET is already in use. Run: umount -R $TARGET"
+    mkdir -p "$TARGET"
+    o=rw; (( DRY_RUN )) && o=ro
+    [[ -n $ROOT_SUBVOL ]] && o+=",subvol=$ROOT_SUBVOL"
+    mount -o "$o" "$ROOT_DEV" "$TARGET" 2>>"$LOG" || die "Could not mount $ROOT_DEV"
+    MOUNTS+=("$TARGET")
+    ok "Mounted $ROOT_DEV"
+    mount_from_fstab
+}
+
+# Mount /boot, /boot/efi, /usr, /var from the broken system's own fstab.
+mount_from_fstab() {
+    local fstab=$TARGET/etc/fstab spec mp fs opts dev sub o
+    local -a mo
+    [[ -f $fstab ]] || return
+    while read -r spec mp fs opts _; do
+        case $mp in /boot|/boot/efi|/efi|/usr|/var) ;; *) continue ;; esac
+        mountpoint -q "$TARGET$mp" && continue
+        dev=$(resolve_spec "$spec") || { warn "Can't find the disk for $mp ($spec)"; continue; }
+        o=""; (( DRY_RUN )) && o=ro
+        sub=$(grep -o 'subvol=[^,]*' <<<"$opts" | head -n1)
+        [[ -n $sub ]] && o=${o:+$o,}$sub
+        mo=(); [[ -n $o ]] && mo=(-o "$o")
+        [[ -d $TARGET$mp ]] || mkdir -p "$TARGET$mp" 2>/dev/null
+        if mount "${mo[@]}" -t "$fs" "$dev" "$TARGET$mp" 2>>"$LOG"; then
+            MOUNTS+=("$TARGET$mp"); ok "Mounted $dev at $mp"
+        else
+            warn "Could not mount $dev at $mp"
+        fi
+    done < <(awk '!/^[[:space:]]*#/ && NF>=2 {print length($2), $0}' "$fstab" | sort -n | cut -d' ' -f2-)
+}
+
+find_esp() {
+    local mp
+    ESP_MP=""
+    for mp in /boot/efi /efi /boot; do
+        if mountpoint -q "$TARGET$mp" 2>/dev/null && [[ $(findmnt -rno FSTYPE "$TARGET$mp") == vfat ]]; then
+            ESP_MP=$mp; ESP_DEV=$(findmnt -rno SOURCE "$TARGET$mp"); return 0
+        fi
+    done
+    for mp in /boot/efi /efi /boot; do
+        [[ -d $TARGET$mp/EFI ]] && { ESP_MP=$mp; return 0; }
+    done
+    return 1
+}
+
+mount_esp_fallback() {
+    [[ -n $ROOT_DIR ]] && return 1
+    local disk esp mp=/boot/efi
+    local -a o=()
+    disk=$(disk_of "$ROOT_DEV")
+    esp=$(find_esp_part "$disk"); [[ -z $esp ]] && esp=$(find_esp_part "")
+    [[ -n $esp ]] || return 1
+    [[ -d $TARGET/efi && ! -d $TARGET/boot/efi ]] && mp=/efi
+    (( DRY_RUN )) && o=(-o ro)
+    [[ -d $TARGET$mp ]] || mkdir -p "$TARGET$mp" 2>/dev/null || return 1
+    mount "${o[@]}" "$esp" "$TARGET$mp" 2>>"$LOG" || return 1
+    MOUNTS+=("$TARGET$mp"); ESP_MP=$mp; ESP_DEV=$esp; ESP_NOT_IN_FSTAB=1
+    ok "Mounted EFI partition $esp at $mp"
+}
+
+prepare_chroot() {
+    (( CHROOT_READY )) && return 0
+    [[ -e $TARGET/bin/sh || -L $TARGET/bin/sh ]] || { err "The system has no /bin/sh - it may be badly damaged"; return 1; }
+    if (( DRY_RUN )); then CHROOT_READY=1; return 0; fi
+    local d
+    for d in proc sys dev run; do mkdir -p "$TARGET/$d"; done
+    mount -t proc proc "$TARGET/proc" && MOUNTS+=("$TARGET/proc")
+    mount --rbind /sys "$TARGET/sys" && mount --make-rslave "$TARGET/sys" && MOUNTS+=("$TARGET/sys")
+    mount --rbind /dev "$TARGET/dev" && mount --make-rslave "$TARGET/dev" && MOUNTS+=("$TARGET/dev")
+    mount --bind /run "$TARGET/run" && MOUNTS+=("$TARGET/run")
+    if [[ $BOOT_MODE == uefi && -d /sys/firmware/efi/efivars ]] \
+        && ! mountpoint -q "$TARGET/sys/firmware/efi/efivars"; then
+        mount -t efivarfs efivarfs "$TARGET/sys/firmware/efi/efivars" 2>/dev/null \
+            && MOUNTS+=("$TARGET/sys/firmware/efi/efivars")
+    fi
+    # make DNS work inside the chroot
+    if ! chroot "$TARGET" /bin/sh -c 'grep -q "^nameserver" /etc/resolv.conf' 2>/dev/null && [[ -f /etc/resolv.conf ]]; then
+        if [[ -e $TARGET/etc/resolv.conf || -L $TARGET/etc/resolv.conf ]]; then
+            RESOLV_BACKUP=$TARGET/etc/resolv.conf.kernelfixer
+            mv "$TARGET/etc/resolv.conf" "$RESOLV_BACKUP"
+        fi
+        cat /etc/resolv.conf >"$TARGET/etc/resolv.conf"; RESOLV_CREATED=1
+    fi
+    CHROOT_READY=1
+}
+
+cleanup() {
+    (( CLEANED )) && return; CLEANED=1
+    local i
+    if (( RESOLV_CREATED )); then
+        rm -f "$TARGET/etc/resolv.conf"
+        [[ -n $RESOLV_BACKUP ]] && mv "$RESOLV_BACKUP" "$TARGET/etc/resolv.conf"
+    fi
+    (( ${#MOUNTS[@]} )) || return
+    sync
+    for (( i = ${#MOUNTS[@]} - 1; i >= 0; i-- )); do
+        umount -R "${MOUNTS[i]}" 2>/dev/null || umount -lR "${MOUNTS[i]}" 2>/dev/null
+    done
+    printf ' %s[ OK ]%s Unmounted everything\n' "$G" "$N"
+}
+
+# ---- understanding the system ------------------------------------------------
+detect_family() {
+    local f id like
+    if f=$(osr_file "$TARGET"); then
+        id=$(osr_get ID "$f"); like=$(osr_get ID_LIKE "$f")
+        OS_ID=$id
+        OS_NAME=$(osr_get PRETTY_NAME "$f"); [[ -z $OS_NAME ]] && OS_NAME=$(osr_get NAME "$f")
+    fi
+    case " $id $like " in
+        *" debian "*|*" ubuntu "*)            FAMILY=debian ;;
+        *" arch "*)                           FAMILY=arch ;;
+        *" fedora "*|*" rhel "*|*" centos "*) FAMILY=fedora ;;
+        *suse*)                               FAMILY=suse ;;
+        *" alpine "*)                         FAMILY=alpine ;;
+        *" void "*)                           FAMILY=void ;;
+        *" gentoo "*)                         FAMILY=gentoo ;;
+        *)  if   target_has dpkg;   then FAMILY=debian
+            elif target_has pacman; then FAMILY=arch
+            elif target_has dnf;    then FAMILY=fedora
+            elif target_has zypper; then FAMILY=suse
+            elif target_has apk;    then FAMILY=alpine
+            elif target_has xbps-install; then FAMILY=void
+            elif target_has emerge; then FAMILY=gentoo
+            fi ;;
+    esac
+    : "${OS_NAME:=Linux}"
+}
+
+detect_loader() {
+    local e=$TARGET$ESP_MP
+    LOADER=none
+    if [[ -f $TARGET/boot/limine.conf || -f $TARGET/boot/limine/limine.conf || -f $TARGET/boot/limine.cfg ]] \
+        || [[ -n $ESP_MP && ( -f $e/limine.conf || -f $e/EFI/limine/limine.conf || -f $e/EFI/BOOT/limine.conf ) ]]; then
+        LOADER=limine
+    elif [[ -n $ESP_MP && ( -f $e/loader/loader.conf || -d $e/EFI/systemd ) ]] \
+        && [[ ! -f $TARGET/boot/grub/grub.cfg && ! -f $TARGET/boot/grub2/grub.cfg ]]; then
+        LOADER=systemd-boot
+    elif [[ -d $TARGET/boot/grub || -d $TARGET/boot/grub2 ]] || target_has grub-install || target_has grub2-install; then
+        LOADER=grub
+    fi
+}
+
+grub_cfg_path() {
+    if   [[ -f $TARGET/boot/grub2/grub.cfg ]]; then echo /boot/grub2/grub.cfg
+    elif [[ -f $TARGET/boot/grub/grub.cfg ]];  then echo /boot/grub/grub.cfg
+    elif target_has grub2-mkconfig && ! target_has grub-mkconfig; then echo /boot/grub2/grub.cfg
+    else echo /boot/grub/grub.cfg; fi
+}
+
+# ---- checks ---------------------------------------------------------------
+check_fstab() {
+    local f=$TARGET/etc/fstab n=0 line spec mp fs opts
+    FSTAB_BAD_LINES=()
+    [[ -f $f ]] || { problem "/etc/fstab is missing"; return; }
+    while IFS= read -r line; do
+        n=$((n + 1))
+        [[ $line =~ ^[[:space:]]*(#|$) ]] && continue
+        read -r spec mp fs opts _ <<<"$line"
+        case $spec in none|tmpfs|proc|sysfs|devpts|shm|overlay|*:*|//*) continue ;; esac
+        case $fs in tmpfs|proc|sysfs|devpts|nfs|nfs4|cifs|smb3|fuse*|9p|virtiofs|none) continue ;; esac
+        [[ $opts == *bind* ]] && continue
+        resolve_spec "$spec" >/dev/null && continue
+        [[ $opts == *nofail* ]] && continue
+        FSTAB_BAD_LINES+=("$n")
+        if [[ $fs == swap ]]; then
+            problem "fstab: swap points to $spec, which doesn't exist (slow boot / 'A start job is running')"
+        else
+            problem "fstab: $mp points to $spec, which doesn't exist (boot drops to an emergency shell)"
+        fi
+    done <"$f"
+    (( ESP_NOT_IN_FSTAB )) && problem "fstab: the EFI partition is missing from fstab"
+}
+
+check_kernels() {
+    local k base ver init i count=0
+    for k in "$TARGET"/boot/vmlinuz* "$TARGET"/boot/vmlinux* "$TARGET"/boot/kernel-* "$TARGET"/boot/bzImage*; do
+        [[ -f $k && ! -L $k ]] || continue
+        count=$((count + 1))
+        base=${k##*/}; ver=${base#vmlinuz-}; ver=${ver#vmlinux-}; ver=${ver#kernel-}
+        if [[ ! -s $k ]]; then
+            problem "Kernel $base is an empty file (update was interrupted)"; NEED_KERNEL=1; continue
+        fi
+        init=""
+        for i in initrd.img-"$ver" initramfs-"$ver".img initramfs-"$ver" initrd-"$ver" initrd-"$ver".img; do
+            [[ -s $TARGET/boot/$i ]] && { init=$i; break; }
+        done
+        if [[ -z $init ]]; then
+            problem "Kernel $base has no initramfs ('Kernel panic - VFS: Unable to mount root fs')"; NEED_INITRAMFS=1
+        fi
+        if [[ $ver =~ ^[0-9]+\.[0-9]+ && ! -d $TARGET/lib/modules/$ver && ! -d $TARGET/usr/lib/modules/$ver ]]; then
+            problem "Kernel $ver has no modules folder (half-finished update)"; NEED_KERNEL=1
+        fi
+    done
+    if (( count == 0 )); then
+        if [[ -n $ESP_MP ]] && compgen -G "$TARGET$ESP_MP/EFI/Linux/*.efi" >/dev/null; then
+            ok "Unified kernel images found on the EFI partition"
+        elif [[ -n $ESP_MP ]] && compgen -G "$TARGET$ESP_MP/*/*/linux" >/dev/null; then
+            ok "Kernels found on the EFI partition (systemd-boot layout)"
+        else
+            problem "No kernel found in /boot"; NEED_KERNEL=1
+        fi
+    else
+        ok "Found $count kernel(s) in /boot"
+    fi
+}
+
+check_loader() {
+    local cfg ruuid e=$TARGET$ESP_MP
+    if [[ $BOOT_MODE == uefi && -z $ESP_MP ]]; then
+        problem "Can't find the EFI system partition"; NEED_LOADER=1
+    fi
+    MODE_MISMATCH=0
+    if [[ $BOOT_MODE == bios && -n $ESP_MP && -d $TARGET$ESP_MP/EFI ]] && { [[ $LOADER == systemd-boot ]] || ! bios_capable; }; then
+        MODE_MISMATCH=1
+        problem "This system boots with UEFI, but the live USB was started in BIOS (legacy) mode. Restart the USB in UEFI mode to fix the bootloader."
+    fi
+    case $LOADER in
+        none)
+            problem "No bootloader found"; NEED_LOADER=1 ;;
+        grub)
+            cfg=$(grub_cfg_path)
+            if [[ ! -s $TARGET$cfg ]]; then
+                problem "GRUB config $cfg is missing (gives the 'grub>' prompt)"; NEED_LOADER_CFG=1
+            else
+                ruuid=$(blkid -s UUID -o value "$ROOT_DEV" 2>/dev/null)
+                if [[ -n $ruuid ]] && grep -q 'root=UUID=' "$TARGET$cfg" && ! grep -q "root=UUID=$ruuid" "$TARGET$cfg"; then
+                    problem "GRUB config points to an old/different root disk"; NEED_LOADER_CFG=1
+                fi
+            fi
+            if [[ $BOOT_MODE == uefi && -n $ESP_MP ]] \
+                && ! compgen -G "$e/EFI/*/grub*.efi" >/dev/null && ! compgen -G "$e/EFI/*/shim*.efi" >/dev/null; then
+                problem "GRUB is missing from the EFI partition"; NEED_LOADER=1
+            fi ;;
+        systemd-boot)
+            if ! compgen -G "$e/loader/entries/*.conf" >/dev/null && ! compgen -G "$e/EFI/Linux/*.efi" >/dev/null; then
+                problem "systemd-boot has no boot entries"; NEED_LOADER_CFG=1
+            fi ;;
+        limine)
+            ruuid=$(blkid -s UUID -o value "$ROOT_DEV" 2>/dev/null)
+            cfg=$(find "$TARGET/boot" "$e" -maxdepth 3 -name 'limine.c*' 2>/dev/null | head -n1)
+            if [[ -n $ruuid && -n $cfg ]] && grep -q 'root=UUID=' "$cfg" && ! grep -q "root=UUID=$ruuid" "$cfg"; then
+                problem "limine.conf points to an old/different root disk (edit root=UUID= by hand)"
+            fi ;;
+    esac
+    if [[ $BOOT_MODE == uefi && -z $ROOT_DIR ]] && command -v efibootmgr >/dev/null; then
+        local entries; entries=$(efibootmgr 2>/dev/null)
+        if [[ -n $entries ]] && ! grep -qiE "${OS_ID:-linux}|grub|linux|limine|shim|ubuntu|debian|fedora|arch|opensuse" <<<"$entries"; then
+            problem "No Linux entry in the UEFI boot menu ('No bootable device')"; NEED_LOADER=1
+        fi
+    fi
+}
+
+check_space() {
+    local avail
+    avail=$(df -Pk "$TARGET" 2>/dev/null | awk 'NR==2{print $4}')
+    [[ -n $avail ]] && (( avail < 512000 )) && problem "Root partition is almost full (${avail} KB free)"
+    if mountpoint -q "$TARGET/boot" 2>/dev/null; then
+        avail=$(df -Pk "$TARGET/boot" 2>/dev/null | awk 'NR==2{print $4}')
+        [[ -n $avail ]] && (( avail < 51200 )) && problem "/boot is almost full (${avail} KB free) - kernel updates may have failed"
+    fi
+}
+
+diagnose() {
+    PROBLEMS=() NEED_KERNEL=0 NEED_INITRAMFS=0 NEED_LOADER=0 NEED_LOADER_CFG=0
+    info "Checking $OS_NAME"
+    say "   Boot mode: ${BOOT_MODE^^}   Family: $FAMILY   Bootloader: $LOADER${ESP_MP:+   EFI partition: $ESP_MP}"
+    check_fstab
+    check_kernels
+    check_loader
+    check_space
+    if (( ${#PROBLEMS[@]} == 0 )); then
+        ok "No obvious problems found. 'Repair everything' can still help (it reinstalls the bootloader)."
+    else
+        say ""
+        if (( REPAIRED )); then
+            say "   ${Y}${B}${#PROBLEMS[@]} problem(s) are still there.${N} Try the reboot anyway, or use the shell (option 8)."
+        else
+            say "   ${R}${B}Found ${#PROBLEMS[@]} problem(s).${N} Choose 'Repair everything' to fix them."
+        fi
+    fi
+}
+
+# ---- fixes ----------------------------------------------------------------
+fix_fstab() {
+    local f=$TARGET/etc/fstab ruuid lines espuuid tmp
+    if (( ${#FSTAB_BAD_LINES[@]} == 0 && ESP_NOT_IN_FSTAB == 0 )); then ok "fstab looks fine"; return 0; fi
+    info "Fixing /etc/fstab"
+    confirm "Fix fstab? (a backup copy is kept)" || return 1
+    ruuid=$(blkid -s UUID -o value "$ROOT_DEV" 2>/dev/null)
+    lines=$(IFS=,; echo "${FSTAB_BAD_LINES[*]}")
+    if (( DRY_RUN )); then
+        say "   [dry-run] would back up fstab, fix the / entry and add 'nofail' to missing disks (lines: ${lines:-none})"
+        (( ESP_NOT_IN_FSTAB )) && say "   [dry-run] would add the EFI partition to fstab"
+        return 0
+    fi
+    cp -a "$f" "$f.kernelfixer-$(date +%Y%m%d-%H%M%S)"
+    tmp=$(mktemp)
+    awk -v bad=",$lines," -v ru="$ruuid" '
+        index(bad, "," NR ",") {
+            if (prev !~ /^# kernelfixer:/) print "# kernelfixer: the disk for the next line was missing"
+            if ($2 == "/" && ru != "") { $1 = "UUID=" ru }
+            else if ($3 == "swap") { print "#" $0; prev = "#"; next }   # swap partition is gone: turn it off
+            else {
+                if ($4 == "") $4 = "defaults"
+                if ($4 !~ /(^|,)nofail(,|$)/) $4 = $4 ",nofail"
+                if ($4 !~ /device-timeout/) $4 = $4 ",x-systemd.device-timeout=5s"
+            }
+        }
+        { print; prev = $0 }' "$f" >"$tmp"
+    if (( ESP_NOT_IN_FSTAB )) && [[ -n $ESP_DEV ]]; then
+        espuuid=$(blkid -s UUID -o value "$ESP_DEV" 2>/dev/null)
+        [[ -n $espuuid ]] && printf '# kernelfixer: EFI partition\nUUID=%s\t%s\tvfat\tumask=0077\t0\t2\n' "$espuuid" "$ESP_MP" >>"$tmp"
+    fi
+    cat "$tmp" >"$f" && rm -f "$tmp"
+    FSTAB_BAD_LINES=() ESP_NOT_IN_FSTAB=0
+    result 0 "Fixed /etc/fstab (backup saved next to it)"
+}
+
+fix_packages() {
+    prepare_chroot || return 1
+    case $FAMILY in
+        debian) info "Finishing interrupted package updates"
+                in_chroot dpkg --configure -a ;;
+        arch)   if [[ -f $TARGET/var/lib/pacman/db.lck ]]; then
+                    info "Removing pacman's stale lock file (left by an interrupted update)"
+                    run rm -f "$TARGET/var/lib/pacman/db.lck"
+                fi ;;
+    esac
+    return 0
+}
+
+fix_initramfs() {
+    prepare_chroot || return 1
+    info "Rebuilding initramfs"
+    local rc=0 v vers
+    vers=$(kernel_versions)
+    if target_has update-initramfs; then
+        for v in $vers; do
+            if [[ -e $TARGET/boot/initrd.img-$v ]]; then in_chroot update-initramfs -u -k "$v" || rc=1
+            else in_chroot update-initramfs -c -k "$v" || rc=1; fi
+        done
+    elif target_has mkinitcpio; then in_chroot mkinitcpio -P || rc=1
+    elif target_has dracut;     then in_chroot dracut --regenerate-all --force || rc=1
+    elif target_has mkinitfs;   then for v in $vers; do in_chroot mkinitfs "$v" || rc=1; done
+    elif target_has genkernel;  then in_chroot genkernel --install initramfs || rc=1
+    else err "No initramfs tool found (update-initramfs, mkinitcpio, dracut, mkinitfs)"; FAILED+=("Rebuild initramfs"); return 1
+    fi
+    [[ -z $vers ]] && ! target_has mkinitcpio && ! target_has dracut && warn "No kernel modules found - you may need to reinstall the kernel"
+    result $rc "Rebuilt initramfs"
+}
+
+fix_kernel() {
+    prepare_chroot || return 1
+    info "Reinstalling the kernel"
+    if ! check_network; then
+        err "This needs internet. Connect the live system to Wi-Fi/Ethernet and try again."
+        FAILED+=("Reinstall kernel (no internet)"); return 1
+    fi
+    local rc=0 pkgs
+    local -a p
+    case $FAMILY in
+        debian)
+            pkgs=$(chroot "$TARGET" dpkg-query -W -f='${Status} ${Package}\n' 'linux-image-*' 2>/dev/null | awk '$1=="install"{print $4}')
+            if [[ -z $pkgs ]]; then
+                if [[ $OS_ID == ubuntu ]] || osr_get ID_LIKE "$(osr_file "$TARGET")" | grep -qw ubuntu; then pkgs=linux-generic
+                else case $ARCH in aarch64) pkgs=linux-image-arm64 ;; *) pkgs=linux-image-amd64 ;; esac; fi
+            fi
+            mapfile -t p <<<"${pkgs:-}"
+            in_chroot dpkg --configure -a
+            in_chroot apt-get update || rc=1
+            in_chroot apt-get install --reinstall -y "${p[@]}" || rc=1
+            in_chroot apt-get -f install -y ;;
+        arch)
+            pkgs=$(chroot "$TARGET" pacman -Qq linux linux-lts linux-zen linux-hardened linux-rt 2>/dev/null)
+            mapfile -t p <<<"${pkgs:-linux}"
+            rm -f "$TARGET/var/lib/pacman/db.lck" 2>/dev/null
+            in_chroot pacman -S --noconfirm "${p[@]}" || in_chroot pacman -Syu --noconfirm "${p[@]}" || rc=1 ;;
+        fedora)
+            in_chroot dnf -y reinstall kernel-core || in_chroot dnf -y install kernel || rc=1 ;;
+        suse)
+            in_chroot zypper --non-interactive install --force kernel-default || rc=1 ;;
+        void)
+            pkgs=$(chroot "$TARGET" xbps-query -l 2>/dev/null | awk '{print $2}' | grep -E '^linux[0-9.]+-[0-9]' | sed 's/-[^-]*$//')
+            mapfile -t p <<<"${pkgs:-linux}"
+            in_chroot xbps-install -Syf "${p[@]}" || rc=1 ;;
+        alpine)
+            pkgs=$(chroot "$TARGET" apk info 2>/dev/null | grep -E '^linux-(lts|virt|edge|stable|rpi)$')
+            mapfile -t p <<<"${pkgs:-linux-lts}"
+            in_chroot apk update
+            in_chroot apk fix "${p[@]}" || rc=1 ;;
+        gentoo)
+            err "On Gentoo you build the kernel yourself. Open the shell (menu option 8) and rebuild it."
+            FAILED+=("Reinstall kernel (Gentoo: do it by hand)"); return 1 ;;
+        *)
+            err "Don't know how to reinstall the kernel on this distro. Use the shell (menu option 8)."
+            FAILED+=("Reinstall kernel"); return 1 ;;
+    esac
+    result $rc "Reinstalled the kernel"
+}
+
+regen_grub_cfg() {
+    local cfg; cfg=$(grub_cfg_path)
+    if   target_has update-grub;    then in_chroot update-grub
+    elif target_has grub2-mkconfig; then in_chroot grub2-mkconfig -o "$cfg"
+    else in_chroot grub-mkconfig -o "$cfg"; fi
+}
+
+regen_sdboot_entries() {
+    local v img rc=0
+    if target_has kernelstub; then in_chroot kernelstub; return; fi
+    target_has kernel-install || { warn "kernel-install not found - add boot entries by hand"; return 1; }
+    for v in $(kernel_versions); do
+        img=/usr/lib/modules/$v/vmlinuz; [[ -e $TARGET$img ]] || img=/boot/vmlinuz-$v
+        [[ -e $TARGET$img ]] || continue
+        in_chroot kernel-install add "$v" "$img" || rc=1
+    done
+    return $rc
+}
+
+pick_disk() {  # $1 = partition; asks the user to confirm the disk
+    local disk ans
+    disk=$(disk_of "$1") || { err "Couldn't work out which disk $1 is on"; return 1; }
+    if (( ! ASSUME_YES )); then
+        read -r -p "   Install the bootloader to $disk? Press Enter, or type another disk: " ans </dev/tty
+        [[ -n $ans ]] && disk=$ans
+        [[ -b $disk ]] || { err "$disk is not a disk"; return 1; }
+    fi
+    echo "$disk"
+}
+
+fix_grub() {
+    local inst=grub-install efitarget disk rc=0
+    local -a id=()
+    target_has grub-install || inst=grub2-install
+    info "Reinstalling GRUB (${BOOT_MODE^^})"
+    confirm "Reinstall GRUB and rebuild its menu?" || return 1
+    if [[ $BOOT_MODE == uefi ]]; then
+        case $ARCH in
+            x86_64) efitarget=x86_64-efi ;; aarch64) efitarget=arm64-efi ;;
+            i?86) efitarget=i386-efi ;;     riscv64) efitarget=riscv64-efi ;;
+            *) efitarget=$ARCH-efi ;;
+        esac
+        if [[ $FAMILY == fedora ]]; then
+            # Fedora boots through signed shim; reinstalling the packages restores it
+            if check_network; then in_chroot dnf -y reinstall 'shim-*' 'grub2-efi-*' grub2-common || rc=1
+            else warn "No internet - can't reinstall shim/GRUB packages, only rebuilding the menu"; fi
+        elif [[ $FAMILY == suse ]] && target_has shim-install; then
+            in_chroot shim-install --config-file=/boot/grub2/grub.cfg || rc=1
+        else
+            [[ $FAMILY != debian && -n $OS_ID ]] && id=(--bootloader-id="$OS_ID")
+            in_chroot "$inst" --target="$efitarget" --efi-directory="$ESP_MP" "${id[@]}" || rc=1
+            # fallback copy for picky firmware - only if nothing else (e.g. Windows) uses that spot
+            if [[ ! -e $TARGET$ESP_MP/EFI/BOOT/BOOTX64.EFI && ! -e $TARGET$ESP_MP/EFI/Boot/bootx64.efi ]]; then
+                in_chroot "$inst" --target="$efitarget" --efi-directory="$ESP_MP" --removable
+            fi
+        fi
+    else
+        disk=$(pick_disk "${BOOT_DEV:-$ROOT_DEV}") || { FAILED+=("Reinstall GRUB"); return 1; }
+        if ! in_chroot "$inst" --target=i386-pc "$disk"; then
+            rc=1
+            warn "If it said 'embedding is not possible', this GPT disk needs a 1 MB 'BIOS boot' partition."
+        fi
+    fi
+    regen_grub_cfg || rc=1
+    result $rc "Reinstalled GRUB"
+}
+
+fix_sdboot() {
+    local rc=0
+    info "Reinstalling systemd-boot"
+    confirm "Reinstall systemd-boot and rebuild its entries?" || return 1
+    in_chroot bootctl install --esp-path="$ESP_MP" || in_chroot bootctl update --esp-path="$ESP_MP" || rc=1
+    regen_sdboot_entries || rc=1
+    result $rc "Reinstalled systemd-boot"
+}
+
+fix_limine() {
+    local share efi dest disk part cfgdir rc=0
+    info "Reinstalling Limine"
+    confirm "Reinstall Limine?" || return 1
+    share=$TARGET/usr/share/limine; [[ -d $share ]] || share=$TARGET/usr/local/share/limine
+    if [[ $BOOT_MODE == uefi ]]; then
+        case $ARCH in aarch64) efi=BOOTAA64.EFI ;; riscv64) efi=BOOTRISCV64.EFI ;; *) efi=BOOTX64.EFI ;; esac
+        [[ -f $share/$efi ]] || { err "Limine's $efi not found in the system ($share)"; FAILED+=("Reinstall Limine"); return 1; }
+        dest=$TARGET$ESP_MP/EFI/limine
+        run mkdir -p "$dest"
+        run cp "$share/$efi" "$dest/$efi" || rc=1
+        if command -v efibootmgr >/dev/null && ! grep -qi limine <<<"$(efibootmgr 2>/dev/null)"; then
+            disk=$(disk_of "$ESP_DEV"); part=$(part_number "$ESP_DEV")
+            if [[ -n $disk && -n $part ]]; then
+                run efibootmgr --create --disk "$disk" --part "$part" --label "Limine" --loader "\\EFI\\limine\\$efi" || rc=1
+            fi
+        fi
+    else
+        disk=$(pick_disk "${BOOT_DEV:-$ROOT_DEV}") || { FAILED+=("Reinstall Limine"); return 1; }
+        cfgdir=$(dirname "$(find "$TARGET/boot" -maxdepth 2 -name 'limine.c*' 2>/dev/null | head -n1)" 2>/dev/null)
+        [[ -d $cfgdir ]] || cfgdir=$TARGET/boot
+        [[ -f $share/limine-bios.sys ]] && run cp "$share/limine-bios.sys" "$cfgdir/"
+        if   target_has limine;        then in_chroot limine bios-install "$disk" || rc=1
+        elif target_has limine-deploy; then in_chroot limine-deploy "$disk" || rc=1
+        else err "The limine program isn't installed in the system"; rc=1; fi
+    fi
+    warn "Limine's config is written by hand - check the kernel paths and root= in limine.conf"
+    result $rc "Reinstalled Limine"
+}
+
+fix_loader() {
+    prepare_chroot || return 1
+    if (( MODE_MISMATCH )); then
+        err "The live USB is in BIOS mode but this system uses UEFI. Reboot the USB in UEFI mode, then run KernelFixer again."
+        if (( AUTO )) || ! { (( ! ASSUME_YES )) && confirm "Install the bootloader in BIOS mode anyway? (not recommended)"; }; then
+            FAILED+=("Reinstall bootloader (restart the USB in UEFI mode)"); return 1
+        fi
+        [[ $LOADER == systemd-boot ]] && { FAILED+=("systemd-boot needs UEFI mode"); return 1; }
+    fi
+    if [[ $BOOT_MODE == uefi && -z $ESP_MP ]]; then
+        mount_esp_fallback || { err "Can't find the EFI partition"; FAILED+=("Reinstall bootloader"); return 1; }
+    fi
+    local l=$LOADER
+    if [[ $l == none ]]; then
+        if target_has grub-install || target_has grub2-install; then l=grub
+        elif target_has limine; then l=limine
+        elif [[ $BOOT_MODE == uefi ]] && target_has bootctl; then l=systemd-boot
+        else err "No bootloader is installed in the system. Install GRUB from the shell (menu option 8)."; FAILED+=("Reinstall bootloader"); return 1
+        fi
+    fi
+    case $l in
+        grub) fix_grub ;; systemd-boot) fix_sdboot ;; limine) fix_limine ;;
+    esac
+}
+
+fix_loader_cfg() {
+    prepare_chroot || return 1
+    info "Rebuilding the boot menu"
+    case $LOADER in
+        grub)         regen_grub_cfg;       result $? "Rebuilt the GRUB menu" ;;
+        systemd-boot) regen_sdboot_entries; result $? "Rebuilt systemd-boot entries" ;;
+        limine)       warn "Limine's config is written by hand - edit limine.conf in the shell (option 8)" ;;
+        *)            warn "No bootloader found - use 'Reinstall bootloader' instead" ;;
+    esac
+}
+
+repair_all() {
+    info "Repairing everything"
+    (( ${#FSTAB_BAD_LINES[@]} || ESP_NOT_IN_FSTAB )) && fix_fstab
+    prepare_chroot || { summary; return 1; }
+    fix_packages
+    (( NEED_KERNEL )) && fix_kernel
+    fix_initramfs
+    fix_loader
+    if (( ! DRY_RUN )); then
+        REPAIRED=1
+        detect_loader
+        diagnose
+    fi
+    summary
+}
+
+chroot_shell() {
+    prepare_chroot || return
+    (( DRY_RUN )) && { say "   [dry-run] would open a shell inside the system"; return; }
+    local -a sh=(/bin/sh -i)
+    [[ -x $TARGET/bin/bash ]] && sh=(/bin/bash --norc -i)
+    say "   You're now inside $OS_NAME as root. Type ${B}exit${N} to come back."
+    chroot "$TARGET" /usr/bin/env HOME=/root TERM="${TERM:-linux}" \
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+        PS1='(kernelfixer) \w # ' "${sh[@]}" </dev/tty >/dev/tty 2>&1
+}
+
+summary() {
+    local f
+    info "Summary"
+    for f in "${FIXED[@]}";  do ok "$f"; done
+    for f in "${FAILED[@]}"; do err "$f"; done
+    (( ${#FIXED[@]} + ${#FAILED[@]} == 0 )) && say "   Nothing was changed."
+    if (( ${#FAILED[@]} == 0 && ${#FIXED[@]} > 0 && ! DRY_RUN )); then
+        say ""
+        say "   ${G}${B}Done! Take out the USB and reboot.${N}"
+    elif (( ${#FAILED[@]} )); then
+        say ""
+        say "   Some fixes failed. The full log is in $LOG"
+        say "   Ask for help at $REPO_URL/issues (attach the log)."
+    fi
+}
+
+menu() {
+    local c
+    while true; do
+        say ""
+        say "${B}KernelFixer${N} - $OS_NAME on ${ROOT_DEV:-$TARGET}"
+        cat <<EOF
+   1) Look for problems again
+   2) Repair everything ${G}(recommended)${N}
+   3) Fix /etc/fstab
+   4) Rebuild initramfs
+   5) Reinstall bootloader ($LOADER)
+   6) Rebuild the boot menu only
+   7) Reinstall the kernel (needs internet)
+   8) Open a shell inside the system
+   9) Show the log
+   q) Quit
+EOF
+        read -r -p "   Choose: " c </dev/tty || c=q
+        case $c in
+            1) diagnose ;;
+            2) repair_all ;;
+            3) fix_fstab ;;
+            4) fix_initramfs ;;
+            5) fix_loader ;;
+            6) fix_loader_cfg ;;
+            7) fix_kernel ;;
+            8) chroot_shell ;;
+            9) tail -n 40 "$LOG" ;;
+            q|Q|0) break ;;
+            *) warn "Pick a number from the list" ;;
+        esac
+    done
+}
+
+goodbye() {
+    if (( ${#FIXED[@]} && ! DRY_RUN )); then
+        say ""
+        say "   ${D}Did KernelFixer save your day? Help keep it going:${N}"
+        say "   ${D}$SPONSOR_URL${N}"
+    fi
+}
+
+parse_args() {
+    while (( $# )); do
+        case $1 in
+            -r|--root)     [[ -n ${2:-} ]] || die "$1 needs a device, e.g. /dev/sda2"; ROOT_DEV=$2; shift ;;
+            --root=*)      ROOT_DEV=${1#*=} ;;
+            -d|--root-dir) [[ -n ${2:-} ]] || die "$1 needs a folder"; ROOT_DIR=$2; shift ;;
+            --root-dir=*)  ROOT_DIR=${1#*=} ;;
+            -a|--auto)     AUTO=1 ASSUME_YES=1 ;;
+            -y|--yes)      ASSUME_YES=1 ;;
+            -n|--dry-run)  DRY_RUN=1 ;;
+            --diagnose)    DIAG_ONLY=1 ;;
+            --no-fsck)     NO_FSCK=1 ;;
+            -h|--help)     usage; exit 0 ;;
+            -V|--version)  echo "kernelfixer $VERSION"; exit 0 ;;
+            *)             die "Unknown option: $1 (see --help)" ;;
+        esac
+        shift
+    done
+}
+
+main() {
+    parse_args "$@"
+    (( EUID == 0 )) || die "KernelFixer needs root. Run: sudo $0 $*"
+    local t
+    for t in lsblk blkid findmnt mount umount chroot; do
+        command -v "$t" >/dev/null || die "Missing tool on the live system: $t"
+    done
+    printf '\n===== KernelFixer %s, %s =====\n' "$VERSION" "$(date)" >>"$LOG"
+    trap cleanup EXIT
+    trap 'exit 130' INT TERM
+
+    banner
+    [[ -d /sys/firmware/efi ]] && BOOT_MODE=uefi || BOOT_MODE=bios
+    ARCH=$(uname -m)
+
+    if [[ -z $ROOT_DIR ]]; then
+        activate_storage
+        select_root
+        (( NO_FSCK || DRY_RUN || DIAG_ONLY )) || run_fsck
+    fi
+    mount_target
+    detect_family
+    if ! find_esp && [[ $BOOT_MODE == uefi ]]; then mount_esp_fallback; fi
+    mountpoint -q "$TARGET/boot" 2>/dev/null && BOOT_DEV=$(findmnt -rno SOURCE "$TARGET/boot" | sed 's/\[.*//')
+    detect_loader
+    ok "System: $OS_NAME"
+
+    diagnose
+    (( DIAG_ONLY )) && exit 0
+    if (( AUTO )); then repair_all; goodbye; exit $(( ${#FAILED[@]} > 0 )); fi
+    menu
+    goodbye
+}
+
+main "$@"
