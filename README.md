@@ -39,7 +39,7 @@ https://github.com/user-attachments/assets/ecea07c8-1178-442b-a9c7-193542b9e26e
 
 A Debian VM boots into `Kernel panic - not syncing: VFS: Unable to mount root fs`. KernelFixer runs from a live USB, finds the missing initramfs and rebuilds it, and the PC boots again. It's one uncut screen recording.
 
-New to this? Read the **[step-by-step tutorial](TUTORIAL.md)**.
+New to this? Read the **[step-by-step tutorial](TUTORIAL.pdf)**.
 
 ## Quick start
 
